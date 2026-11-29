@@ -1,0 +1,869 @@
+---
+title: "Análisis estadístico del consumo de alimentos por entidad federativa"
+subtitle: "Exploración, inferencia, ANOVA, componentes principales y conglomerados"
+author:
+  - Lourdes Mercedes Camacho Rangel
+  - Luz Alondra Carpio González
+  - Jazmín Guadalupe Cruz Bertadillo
+  - Christian Leonardo López Carranza
+lang: es
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    code-tools: true
+    df-print: paged
+    theme: cosmo
+    fontsize: 1.05rem
+    grid:
+      sidebar-width: 250px
+      body-width: 1050px
+      margin-width: 250px
+      gutter-width: 1.5rem
+execute:
+  warning: false
+  message: false
+---
+
+```{=html}
+<style>
+main.content { text-align: justify; }
+h1, h2, h3 { color: #24476b; }
+.callout { border-radius: 10px; }
+</style>
+```
+
+```{r}
+#| label: paquetes
+#| code-fold: true
+
+library(tidyverse)
+library(factoextra)
+library(FactoMineR)
+library(cluster)
+library(car)
+library(broom)
+library(knitr)
+library(kableExtra)
+library(scales)
+
+if (!exists("alimentos_porcentaje")) {
+  alimentos_porcentaje <- readr::read_csv(
+    "alimentos_porcentaje.csv",
+    show_col_types = FALSE
+  )
+}
+
+datos <- alimentos_porcentaje
+
+# Variables de identificación y agrupación
+datos <- datos |>
+  mutate(
+    ZONA = factor(ZONA, levels = c("NORTE", "CENTRO", "SUR")),
+    NOM_ENT = as.character(NOM_ENT),
+    ABR_ENT = as.character(ABR_ENT)
+  )
+
+# Variables de participación porcentual en el consumo de alimentos.
+# Se excluye suma_alimentos porque vale 100 para todas las entidades.
+vars_alimentos <- c(
+  "cereales", "carnes", "pescado", "leche", "huevo",
+  "aceites", "tuberculo", "verduras", "frutas", "azucar",
+  "cafe", "especias", "otros_alim", "bebidas", "ali_fuera"
+)
+
+datos_num <- datos |> select(all_of(vars_alimentos))
+```
+
+# 1. Introducción
+
+El presente proyecto analiza la distribución porcentual del consumo de alimentos en las entidades federativas de México. El objetivo es identificar patrones, comparar el comportamiento entre regiones y explorar semejanzas entre los estados mediante herramientas de estadística descriptiva y multivariada.
+
+Se presta especial atención a la variable `ali_fuera`, que representa el porcentaje correspondiente al consumo de alimentos fuera del hogar. Se busca conocer si existen diferencias entre regiones, sin asumir que estas se explican por una sola causa: también podrían intervenir factores como el ingreso, los precios, la disponibilidad de establecimientos y las condiciones de vida.
+
+## 1.1 Descripción de la base
+
+La base contiene 32 observaciones, correspondientes a las entidades federativas, y variables que expresan la participación porcentual de distintas categorías de alimentos. Cada fila representa un estado, no un hogar ni una persona.
+
+Por lo tanto, las conclusiones describen diferencias entre entidades federativas y no deben interpretarse como comportamientos individuales de todos sus habitantes.
+
+```{r}
+#| label: vistazo-base
+
+dim(datos)
+glimpse(datos)
+
+datos |>
+  count(ZONA) |>
+  kable(caption = "Número de entidades por región") |>
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover"))
+```
+
+## 1.2 Consideración sobre los porcentajes
+
+Las categorías alimentarias son participaciones que, en conjunto, suman aproximadamente 100% en cada entidad. Esto significa que un aumento en la participación de una categoría puede acompañarse de una disminución en otra. Por ello, las correlaciones y los resultados multivariados deben interpretarse considerando esta característica composicional.
+
+# 2. Análisis exploratorio de datos (EDA)
+
+El análisis exploratorio permite conocer la distribución de las variables, identificar diferencias entre estados y observar posibles valores extremos antes de aplicar pruebas inferenciales.
+
+:::: panel-tabset
+
+## 2.1 Estadísticos descriptivos
+
+```{r}
+resumen <- datos_num |>
+  pivot_longer(everything(), names_to = "categoria", values_to = "porcentaje") |>
+  group_by(categoria) |>
+  summarise(
+    Media = mean(porcentaje, na.rm = TRUE),
+    Mediana = median(porcentaje, na.rm = TRUE),
+    Desv_est = sd(porcentaje, na.rm = TRUE),
+    Minimo = min(porcentaje, na.rm = TRUE),
+    Maximo = max(porcentaje, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  mutate(across(where(is.numeric), ~ round(.x, 2)))
+
+kable(resumen, caption = "Estadísticos descriptivos por categoría alimentaria") |>
+  kable_styling(full_width = TRUE, bootstrap_options = c("striped", "hover")) |>
+  scroll_box(width = "100%", height = "400px")
+```
+
+**Interpretación:** en promedio, las categorías que más pesan en la canasta de alimentos de los estados son las **carnes (17.53%)** y los **alimentos consumidos fuera del hogar (17.30%)**, seguidas de los cereales (14.40%) y de la categoría "otros alimentos" (11.84%). En el otro extremo están las especias (0.82%), el azúcar (0.88%), el café (0.92%) y los aceites (1.28%), que representan una parte muy pequeña del total.
+
+También importa qué tanto cambia cada categoría de un estado a otro (desviación estándar). Las que más varían son otros alimentos (3.86), carnes (3.50) y alimentos fuera del hogar (3.43). Por ejemplo, el porcentaje de carnes va de 11.84% a 30.33%: hay estados que le dedican más del doble que otros. Los cereales, en cambio, son mucho más parejos (desviación de 1.79): todos los estados les destinan entre 11.4% y 18.1%.
+
+En pocas palabras, hay categorías que se parecen en todo el país y otras que cambian bastante de un lugar a otro. Estas últimas son las más interesantes para comparar regiones.
+
+## 2.2 Distribución de los porcentajes
+
+```{r}
+datos_num |>
+  pivot_longer(everything(), names_to = "categoria", values_to = "porcentaje") |>
+  ggplot(aes(x = porcentaje)) +
+  geom_histogram(bins = 12, fill = "#3976A8", color = "white", alpha = 0.9) +
+  facet_wrap(~ categoria, scales = "free", ncol = 3) +
+  labs(
+    title = "Distribución de las participaciones porcentuales",
+    x = "Porcentaje", y = "Número de entidades"
+  ) +
+  theme_minimal(base_size = 11)
+```
+
+**Interpretación:** un histograma nos dice cómo se reparten los estados: si la mayoría está cerca del promedio o si hay algunos muy alejados. Una forma sencilla de leerlo es comparar la media con la mediana (tabla anterior). Cuando son casi iguales, la distribución es bastante simétrica; cuando la media es mayor que la mediana, hay unos pocos estados con valores altos que "jalan" el promedio hacia arriba.
+
+- **Categorías simétricas:** cereales (media 14.40, mediana 14.28), huevo (3.79 y 3.76), aceites (1.28 y 1.28) y tubérculos (1.43 y 1.45). La mayoría de los estados se concentra cerca del promedio.
+- **Categorías con cola hacia valores altos:** otros alimentos (media 11.84 y mediana 10.86), carnes (17.53 y 16.87), pescado (1.82 y 1.55) y azúcar (0.88 y 0.77). La mayoría de los estados tiene valores bajos o moderados y pocos estados tienen valores bastante altos. Es muy claro en otros alimentos (máximo de 24.34%, más del doble de su mediana) y en carnes (máximo de 30.33%).
+- **Alimentos fuera del hogar:** los valores se reparten de forma amplia (de 11.37% a 24.47%), sin extremos exagerados.
+
+Los estados con valores muy altos no son errores de la base: son entidades con un perfil de consumo distinto, y las secciones de PCA y clusters ayudan precisamente a identificarlos. Con solo 32 estados, los histogramas son una referencia aproximada, no una descripción exacta.
+
+## 2.3 Comparación entre estados
+
+```{r}
+datos |>
+  select(NOM_ENT, all_of(vars_alimentos)) |>
+  pivot_longer(-NOM_ENT, names_to = "categoria", values_to = "porcentaje") |>
+  ggplot(aes(x = categoria, y = NOM_ENT, fill = porcentaje)) +
+  geom_tile(color = "white", linewidth = 0.2) +
+  scale_fill_viridis_c(option = "C", name = "Porcentaje") +
+  labs(
+    title = "Composición porcentual por entidad federativa",
+    x = "Categoría alimentaria", y = "Entidad"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        axis.text.y = element_text(size = 7))
+```
+
+**Interpretación:** en el mapa de calor cada fila es un estado y cada columna una categoría; los colores claros (amarillos) indican un porcentaje alto y los oscuros uno bajo. Hay dos cosas que se pueden leer:
+
+1. **Diferencias entre categorías (columnas):** carnes, alimentos fuera del hogar y cereales se ven claros en prácticamente todos los estados, porque pesan mucho en la canasta; especias, café, azúcar y aceites se ven oscuros en todos, porque pesan poco. Esto confirma lo que ya mostraba la tabla de medias.
+2. **Diferencias entre estados (filas):** en categorías como otros alimentos, carnes, bebidas y alimentos fuera del hogar hay contraste, es decir, unos estados se ven claros y otros oscuros. En cambio, en cereales los colores son casi uniformes. Por ejemplo, como se verá en la sección 8, un grupo de estados (Campeche, Colima, Nayarit, Quintana Roo y Yucatán) destina en promedio un peso muy alto a otros alimentos.
+
+Como todas las columnas comparten la misma escala de color, las categorías pequeñas siempre se ven oscuras; lo importante aquí es fijarse en los **patrones**: los estados cuyas filas "se parecen" en colores tienen perfiles de consumo similares, y esa idea es la que se aprovecha después en los clusters.
+
+## 2.4 Enfoque: alimentos fuera del hogar
+
+```{r}
+ggplot(datos, aes(x = reorder(NOM_ENT, ali_fuera), y = ali_fuera, fill = ZONA)) +
+  geom_col(show.legend = TRUE) +
+  coord_flip() +
+  scale_fill_brewer(palette = "Set2") +
+  labs(
+    title = "Porcentaje destinado a alimentos fuera del hogar por estado",
+    x = "Entidad federativa",
+    y = "Porcentaje de alimentos fuera del hogar",
+    fill = "Región"
+  ) +
+  theme_minimal()
+```
+
+**Interpretación:** la gráfica ordena los estados de menor a mayor porcentaje de alimentos fuera del hogar y los colorea por región. El promedio nacional es de 17.30%, pero entre estados hay una diferencia grande: el valor más bajo es 11.37% y el más alto 24.47%, es decir, un estado destina casi el doble que otro a comer fuera de casa.
+
+Por región, el promedio del Centro (19.18%) es el más alto, el del Norte (16.89%) queda en medio y el del Sur (14.52%) es el más bajo. Por eso es de esperar que haya más barras del Centro en la parte alta y más barras del Sur en la parte baja. El Norte es la región más dispersa (desviación estándar de 3.43), así que sus estados aparecen repartidos a lo largo de toda la gráfica.
+
+Hasta aquí solo estamos **describiendo**. Si estas diferencias entre regiones son lo bastante grandes como para no atribuirlas al azar, se revisa en las secciones 5 y 6.
+
+::::
+
+# 3. Análisis de medias por entidad y región
+
+En esta sección se comparan los porcentajes promedio de las categorías alimentarias. Es importante recordar que la media por región resume las entidades que pertenecen a ella; no representa directamente el promedio de gasto de cada hogar.
+
+:::: panel-tabset
+
+## 3.1 Media por categoría a nivel nacional
+
+```{r}
+medias_nacionales <- datos_num |>
+  summarise(across(everything(), ~ mean(.x, na.rm = TRUE))) |>
+  pivot_longer(everything(), names_to = "categoria", values_to = "media") |>
+  arrange(desc(media)) |>
+  mutate(media = round(media, 2))
+
+kable(medias_nacionales, col.names = c("Categoría", "Media (%)"),
+      caption = "Media porcentual entre las entidades federativas") |>
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover"))
+```
+
+```{r}
+ggplot(medias_nacionales, aes(x = reorder(categoria, media), y = media)) +
+  geom_col(fill = "#3976A8") +
+  coord_flip() +
+  labs(title = "Media porcentual por categoría alimentaria",
+       x = "Categoría", y = "Media (%)") +
+  theme_minimal()
+```
+
+## 3.2 Medias por región
+
+```{r}
+medias_region <- datos |>
+  group_by(ZONA) |>
+  summarise(across(all_of(vars_alimentos), ~ mean(.x, na.rm = TRUE)),
+            .groups = "drop") |>
+  pivot_longer(-ZONA, names_to = "categoria", values_to = "media")
+
+kable(medias_region |> mutate(media = round(media, 2)),
+      caption = "Media porcentual por región y categoría") |>
+  kable_styling(full_width = TRUE, bootstrap_options = c("striped", "hover")) |>
+  scroll_box(width = "100%", height = "400px")
+```
+
+```{r}
+ggplot(medias_region, aes(x = categoria, y = media, fill = ZONA)) +
+  geom_col(position = "dodge") +
+  scale_fill_brewer(palette = "Set2") +
+  labs(title = "Comparación de medias por región",
+       x = "Categoría alimentaria", y = "Media (%)", fill = "Región") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+**Interpretación:** al comparar las tres regiones se observan perfiles distintos:
+
+- **Norte:** es la región con mayor porcentaje en bebidas (10.40%), huevo (4.43%), leche (7.78%), café (1.05%), especias (1.04%), tubérculos (1.83%) y aceites (1.43%). Es la que menos destina a carnes entre las tres (14.93%).
+- **Centro:** destaca en alimentos fuera del hogar (19.18%), verduras (10.22%) y frutas (4.49%). Es la región que menos destina a bebidas (6.09%), café (0.72%) y especias (0.66%).
+- **Sur:** tiene el mayor porcentaje en carnes (20.31%), pescado (2.32%), azúcar (1.20%) y otros alimentos (13.41%), y el menor en leche (5.43%), frutas (2.87%), tubérculos (1.11%) y alimentos fuera del hogar (14.52%).
+
+Dicho de otra forma, en el Sur pesan más los alimentos que se preparan y consumen en casa (carnes, pescado), en el Centro se come relativamente más fuera de casa y se consumen más frutas y verduras, y en el Norte pesan más las bebidas y los lácteos y el huevo. Las categorías con menos diferencias entre regiones son los cereales (14.13%, 14.38% y 14.77%).
+
+Estas diferencias son **descriptivas**: no sabemos todavía si son lo bastante grandes para considerarse reales y no producto del azar. Eso se revisa en las siguientes secciones.
+
+::::
+
+# 4. Estimación por intervalos de confianza
+
+Se estiman intervalos de confianza del 95% para las medias de las participaciones porcentuales. El intervalo se calcula mediante la distribución t de Student:
+
+\[
+IC_{95\%} = \bar{x} \pm t_{\alpha/2,n-1}\frac{s}{\sqrt{n}}
+\]
+
+Dado que se cuenta con las 32 entidades federativas, estos intervalos deben interpretarse bajo el supuesto de que los estados observados representan un proceso o población de referencia más amplia. Si el interés se limita exclusivamente a las 32 entidades actuales, las medias calculadas son descriptivas del conjunto completo.
+
+:::: panel-tabset
+
+## 4.1 Intervalos nacionales
+
+```{r}
+ic_nacional <- datos_num |>
+  pivot_longer(everything(), names_to = "categoria", values_to = "porcentaje") |>
+  group_by(categoria) |>
+  summarise(
+    n = sum(!is.na(porcentaje)),
+    media = mean(porcentaje, na.rm = TRUE),
+    sd = sd(porcentaje, na.rm = TRUE),
+    error = qt(0.975, df = n - 1) * sd / sqrt(n),
+    inferior = media - error,
+    superior = media + error,
+    .groups = "drop"
+  ) |>
+  mutate(across(where(is.numeric), ~ round(.x, 3)))
+
+kable(ic_nacional, caption = "Intervalos de confianza del 95% para las medias") |>
+  kable_styling(full_width = TRUE, bootstrap_options = c("striped", "hover")) |>
+  scroll_box(width = "100%", height = "400px")
+```
+
+```{r}
+ggplot(ic_nacional, aes(x = reorder(categoria, media), y = media)) +
+  geom_point(size = 2.5, color = "#24476b") +
+  geom_errorbar(aes(ymin = inferior, ymax = superior), width = 0.2,
+                color = "#3976A8") +
+  coord_flip() +
+  labs(title = "Intervalos de confianza del 95% por categoría",
+       x = "Categoría", y = "Media porcentual e IC 95%") +
+  theme_minimal()
+```
+
+## 4.2 Intervalos regionales para alimentos fuera del hogar
+
+```{r}
+ic_ali_fuera <- datos |>
+  group_by(ZONA) |>
+  summarise(
+    n = sum(!is.na(ali_fuera)),
+    media = mean(ali_fuera, na.rm = TRUE),
+    sd = sd(ali_fuera, na.rm = TRUE),
+    error = qt(0.975, df = n - 1) * sd / sqrt(n),
+    inferior = media - error,
+    superior = media + error,
+    .groups = "drop"
+  ) |>
+  mutate(across(where(is.numeric), ~ round(.x, 3)))
+
+kable(ic_ali_fuera, caption = "IC del 95% para alimentos fuera del hogar por región") |>
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover"))
+```
+
+```{r}
+ggplot(ic_ali_fuera, aes(x = ZONA, y = media, color = ZONA)) +
+  geom_point(size = 3) +
+  geom_errorbar(aes(ymin = inferior, ymax = superior), width = 0.15) +
+  labs(title = "IC del 95% del consumo fuera del hogar por región",
+       x = "Región", y = "Media (%)") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+**Interpretación:** un intervalo de confianza del 95% es un rango de valores razonables para el promedio "verdadero". Entre más angosto, más precisa es la estimación.
+
+**A nivel nacional:** por ejemplo, el porcentaje promedio de alimentos fuera del hogar está, con 95% de confianza, entre 16.07% y 18.54%; el de carnes, entre 16.27% y 18.79%. Los intervalos más angostos son los de las categorías pequeñas y parecidas entre estados (especias, de 0.73% a 0.91%, y café, de 0.82% a 1.03%). Los más anchos en términos absolutos son los de otros alimentos (10.45% a 13.24%), carnes y alimentos fuera del hogar, porque son las categorías en las que los estados más se diferencian entre sí.
+
+**Por región (alimentos fuera del hogar):**
+
+- Norte: de 14.44% a 19.34%
+- Centro: de 17.54% a 20.82%
+- Sur: de 12.49% a 16.56%
+
+Los intervalos del Norte y del Sur son más anchos porque tienen pocos estados (10 y 8) y, en el caso del Norte, mayor variación; con pocos datos hay más incertidumbre. Lo más importante es que los intervalos del **Centro y del Sur no se traslapan** (el Centro empieza en 17.54% y el Sur termina en 16.56%), lo que sugiere que sí hay una diferencia entre esas dos regiones. En cambio, el intervalo del Norte se traslapa con los otros dos, así que con estos datos no se puede distinguir claramente al Norte del Centro ni del Sur. Esto es solo una pista visual; las pruebas formales de las siguientes secciones son las que confirman o no estas diferencias.
+
+::::
+
+# 5. Prueba de hipótesis: Norte frente a Sur
+
+## 5.1 Planteamiento
+
+Se analiza si el porcentaje promedio destinado a alimentos fuera del hogar presenta diferencias entre las entidades de las regiones Norte y Sur.
+
+- **Hipótesis nula (\(H_0\)):** la media de `ali_fuera` en el Norte es igual a la media del Sur.
+- **Hipótesis alternativa (\(H_1\)):** las medias de `ali_fuera` en el Norte y el Sur son diferentes.
+- **Nivel de significancia:** \(\alpha = 0.05\).
+
+Se utiliza la prueba t de Welch para dos muestras independientes, ya que no requiere suponer que las varianzas de los dos grupos son iguales.
+
+## 5.2 Estadísticos descriptivos y visualización
+
+```{r}
+datos_ns <- datos |>
+  filter(ZONA %in% c("NORTE", "SUR")) |>
+  droplevels()
+
+resumen_ns <- datos_ns |>
+  group_by(ZONA) |>
+  summarise(
+    n = n(),
+    media = mean(ali_fuera),
+    desviacion = sd(ali_fuera),
+    .groups = "drop"
+  )
+
+kable(resumen_ns |> mutate(across(where(is.numeric), ~ round(.x, 3))),
+      caption = "Consumo fuera del hogar: Norte y Sur") |>
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover"))
+```
+
+```{r}
+ggplot(datos_ns, aes(x = ZONA, y = ali_fuera, fill = ZONA)) +
+  geom_boxplot(alpha = 0.65, width = 0.55, outlier.shape = NA) +
+  geom_jitter(width = 0.08, size = 2.5, alpha = 0.8) +
+  scale_fill_brewer(palette = "Set2") +
+  labs(title = "Consumo fuera del hogar: comparación Norte-Sur",
+       x = "Región", y = "Porcentaje") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+## 5.3 Aplicación de la prueba t de Welch
+
+```{r}
+prueba_welch <- t.test(
+  ali_fuera ~ ZONA,
+  data = datos_ns,
+  alternative = "two.sided",
+  var.equal = FALSE,
+  conf.level = 0.95
+)
+
+prueba_welch
+```
+
+```{r}
+resultado_welch <- broom::tidy(prueba_welch) |>
+  mutate(across(where(is.numeric), ~ round(.x, 4)))
+
+kable(resultado_welch, caption = "Resultado de la prueba t de Welch") |>
+  kable_styling(full_width = TRUE, bootstrap_options = c("striped", "hover"))
+```
+
+## 5.4 Decisión e interpretación automática
+
+```{r}
+p_welch <- prueba_welch$p.value
+media_norte <- mean(datos_ns$ali_fuera[datos_ns$ZONA == "NORTE"])
+media_sur <- mean(datos_ns$ali_fuera[datos_ns$ZONA == "SUR"])
+
+cat("Media Norte:", round(media_norte, 3), "%\n")
+cat("Media Sur:", round(media_sur, 3), "%\n")
+cat("Valor p:", format.pval(p_welch, digits = 4), "\n\n")
+
+if (p_welch < 0.05) {
+  cat("Decisión: se rechaza H0. Existe evidencia estadística de una diferencia entre las medias de Norte y Sur al 5% de significancia.")
+} else {
+  cat("Decisión: no se rechaza H0. No se encontró evidencia estadística suficiente para afirmar que las medias de Norte y Sur sean diferentes al 5% de significancia.")
+}
+```
+
+**Interpretación:** en promedio, los estados del Norte destinan 16.89% a alimentos fuera del hogar y los del Sur 14.52%, es decir, el Norte gasta unos 2.4 puntos porcentuales más. La pregunta es si esa diferencia es lo bastante grande para pensar que no se debe a la casualidad.
+
+El valor p fue de **0.1064**. Se interpreta así: si en realidad no hubiera ninguna diferencia entre Norte y Sur, habría alrededor de un 10.6% de probabilidad de observar una diferencia como esta (o mayor) solo por azar. Como esa probabilidad es mayor que 5%, **no se rechaza H0**: no hay evidencia suficiente para afirmar que el Norte y el Sur sean distintos en este indicador. Esto coincide con el intervalo de confianza de la diferencia (de -0.57 a 5.30), que incluye el cero: es posible que la diferencia real sea nula, pero también que llegue hasta unos 5 puntos.
+
+Hay que tener cuidado con dos ideas. Primero, "no rechazar H0" **no significa demostrar que sean iguales**; con solo 10 y 8 estados, la prueba tiene poca capacidad para detectar diferencias moderadas. Segundo, aunque la diferencia hubiera sido significativa, solo mostraría que está asociada con la región, no que la ubicación geográfica sea su causa.
+
+# 6. Análisis de varianza (ANOVA)
+
+## 6.1 Planteamiento
+
+Ahora se amplía la comparación a las tres regiones: Norte, Centro y Sur.
+
+- **\(H_0\):** las medias de `ali_fuera` son iguales en las tres regiones.
+- **\(H_1\):** al menos una media regional es diferente.
+- **Nivel de significancia:** \(\alpha = 0.05\).
+
+El ANOVA de un factor permite evaluar simultáneamente si las medias de los tres grupos presentan diferencias estadísticamente significativas.
+
+:::: panel-tabset
+
+## 6.2 Comparación gráfica
+
+```{r}
+ggplot(datos, aes(x = ZONA, y = ali_fuera, fill = ZONA)) +
+  geom_boxplot(alpha = 0.7, outlier.shape = NA) +
+  geom_jitter(width = 0.08, size = 2.3, alpha = 0.8) +
+  scale_fill_brewer(palette = "Set2") +
+  labs(title = "Porcentaje de alimentos fuera del hogar por región",
+       x = "Región", y = "Porcentaje") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+## 6.3 Estadísticos por región
+
+```{r}
+datos |>
+  group_by(ZONA) |>
+  summarise(
+    n = n(),
+    media = mean(ali_fuera),
+    desviacion = sd(ali_fuera),
+    .groups = "drop"
+  ) |>
+  mutate(across(where(is.numeric), ~ round(.x, 3))) |>
+  kable(caption = "Estadísticos descriptivos por región") |>
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover"))
+```
+
+## 6.4 Estimación del ANOVA
+
+```{r}
+modelo_anova <- aov(ali_fuera ~ ZONA, data = datos)
+summary(modelo_anova)
+```
+
+```{r}
+tabla_anova <- broom::tidy(modelo_anova) |>
+  mutate(across(where(is.numeric), ~ round(.x, 4)))
+
+kable(tabla_anova, caption = "Tabla de análisis de varianza") |>
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover"))
+```
+
+## 6.5 Revisión de supuestos
+
+Se revisan dos condiciones importantes del ANOVA: normalidad aproximada de los residuos y homogeneidad de varianzas.
+
+```{r}
+# Normalidad de los residuos
+shapiro.test(residuals(modelo_anova))
+```
+
+```{r}
+# Homogeneidad de varianzas
+car::leveneTest(ali_fuera ~ ZONA, data = datos)
+```
+
+```{r}
+# Diagnóstico gráfico de residuos
+par(mfrow = c(1, 2))
+plot(modelo_anova, which = 1)
+plot(modelo_anova, which = 2)
+par(mfrow = c(1, 1))
+```
+
+## 6.6 Comparaciones posteriores
+
+Si el ANOVA resulta significativo, se utiliza Tukey para identificar entre qué pares de regiones se encuentran las diferencias.
+
+```{r}
+TukeyHSD(modelo_anova)
+```
+
+::::
+
+**Interpretación:** el ANOVA pregunta si las medias de las tres regiones son todas iguales. El resultado fue F = 6.49 con un valor p de **0.0047**, mucho menor que 0.05, por lo que **se rechaza H0**: hay evidencia de que al menos una región tiene un promedio distinto de alimentos fuera del hogar. Para tener una idea del tamaño del efecto: la región explica alrededor del 31% de las diferencias entre estados en esta variable (112.7 de un total de 364.6), y el 69% restante se debe a otras cosas que varían dentro de cada región.
+
+El ANOVA solo avisa que *alguna* diferencia existe, pero no dice cuál. Para eso se usó la prueba de Tukey, que compara las regiones de dos en dos:
+
+- **Sur frente a Centro:** el Sur está unos 4.65 puntos porcentuales por debajo del Centro (intervalo de -7.88 a -1.43, p = 0.0036). **Esta es la única diferencia significativa.**
+- **Centro frente a Norte:** el Centro está 2.29 puntos arriba (p = 0.164): no es significativa.
+- **Sur frente a Norte:** el Sur está 2.37 puntos abajo (p = 0.224): no es significativa, lo que coincide con la prueba t de la sección anterior.
+
+En conjunto, el Norte queda "en medio" y se parece estadísticamente a las otras dos regiones, mientras que el Centro y el Sur sí son diferentes entre sí. Esto también coincide con lo que mostraban los intervalos de confianza de la sección 4.
+
+**¿Se puede confiar en el resultado?** El ANOVA funciona bien cuando los residuos (lo que "sobra" después de considerar la región) son más o menos normales y las regiones tienen una variación parecida. La prueba de Shapiro-Wilk dio p = 0.87, lo que indica que no hay problemas con la normalidad, y las desviaciones estándar de las tres regiones son del mismo orden (entre 2.4 y 3.4), lo que va en línea con lo que revisa la prueba de Levene. Los gráficos de residuos sirven para confirmar visualmente que no hay patrones raros. Por lo tanto, los resultados se consideran confiables y no hace falta recurrir a una prueba alternativa como el Welch ANOVA.
+
+# 7. Análisis de Componentes Principales (PCA)
+
+El PCA permite resumir la información de varias categorías alimentarias en componentes que concentran la mayor parte de la variabilidad. Se sigue el procedimiento utilizado en el material de clase mediante `prcomp()`, centrando y estandarizando las variables.
+
+Se excluyen las variables de identificación (`CVE_ENT`, `NOM_ENT`, `ABR_ENT`), la variable de agrupación (`ZONA`) y `suma_alimentos`, porque esta última es constante e igual a 100.
+
+:::: panel-tabset
+
+## 7.1 Eigenvalores y varianza explicada
+
+```{r}
+PCA_alimentos <- prcomp(datos_num, scale. = TRUE, center = TRUE)
+
+eig_valor <- factoextra::get_eigenvalue(PCA_alimentos)
+
+eig_tabla <- data.frame(
+  Componente = paste0("PC", seq_len(nrow(eig_valor))),
+  Eigenvalor = round(eig_valor$eigenvalue, 3),
+  Varianza = round(eig_valor$variance.percent, 2),
+  Varianza_acumulada = round(eig_valor$cumulative.variance.percent, 2)
+)
+
+kable(eig_tabla, col.names = c("Componente", "Eigenvalor",
+                               "% de varianza", "% acumulado")) |>
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover")) |>
+  scroll_box(width = "100%", height = "350px")
+```
+
+## 7.2 Gráfico de sedimentación
+
+```{r}
+fviz_eig(PCA_alimentos, addlabels = TRUE, barfill = "#3976A8",
+         barcolor = "#24476b") +
+  labs(title = "Porcentaje de varianza explicado por componente")
+```
+
+## 7.3 Coeficientes o loadings
+
+```{r}
+loadings_pca <- as.data.frame(PCA_alimentos$rotation) |>
+  rownames_to_column("Variable")
+
+kable(loadings_pca, digits = 3,
+      caption = "Loadings de las variables en cada componente") |>
+  kable_styling(full_width = TRUE, bootstrap_options = c("striped", "hover")) |>
+  scroll_box(width = "100%", height = "400px")
+```
+
+## 7.4 Contribución de las variables
+
+```{r}
+fviz_pca_var(
+  PCA_alimentos,
+  col.var = "contrib",
+  gradient.cols = c("#24476b", "#f0b44d", "#d94b3d"),
+  repel = TRUE
+) +
+  labs(title = "Contribución de las variables al PCA")
+```
+
+## 7.5 Contribución a la primera componente
+
+```{r}
+fviz_contrib(PCA_alimentos, choice = "var", axes = 1, top = 15)
+```
+
+## 7.6 Contribución a la segunda componente
+
+```{r}
+fviz_contrib(PCA_alimentos, choice = "var", axes = 2, top = 15)
+```
+
+## 7.7 Biplot
+
+```{r}
+fviz_pca_biplot(
+  PCA_alimentos,
+  geom.ind = "point",
+  habillage = datos$ZONA,
+  addEllipses = FALSE,
+  pointsize = 2.5,
+  alpha.ind = 0.8,
+  col.var = "black",
+  label = "var",
+  repel = TRUE
+) +
+  labs(title = "Biplot del consumo porcentual de alimentos",
+       color = "Región")
+```
+
+## 7.8 Proyección de las entidades
+
+```{r}
+scores_pca <- as.data.frame(PCA_alimentos$x) |>
+  mutate(
+    Entidad = datos$ABR_ENT,
+    Region = datos$ZONA
+  )
+
+ggplot(scores_pca, aes(x = PC1, y = PC2, color = Region, label = Entidad)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey70") +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey70") +
+  geom_point(size = 3) +
+  geom_text(nudge_y = 0.25, size = 3, show.legend = FALSE) +
+  scale_color_brewer(palette = "Set2") +
+  labs(title = "Proyección de las entidades en las dos primeras componentes",
+       x = "Componente principal 1", y = "Componente principal 2",
+       color = "Región") +
+  theme_minimal()
+```
+
+::::
+
+**Guía para interpretar el PCA:**
+
+- Los eigenvalores y porcentajes indican cuánta variabilidad resume cada componente.
+- Los loadings muestran la relación de cada variable con las componentes.
+- Las contribuciones identifican qué categorías participan más en la construcción de cada componente.
+- En el biplot, entidades cercanas presentan perfiles porcentuales relativamente similares en el plano representado; las flechas muestran la dirección de las variables.
+
+La interpretación económica de cada componente debe realizarse observando conjuntamente sus loadings y contribuciones. No se asignará un significado económico a una componente únicamente por su número.
+
+**Interpretación:** el PCA toma las 15 categorías y las resume en unas cuantas "ideas principales" (componentes), de forma que podamos ver los patrones sin revisar variable por variable.
+
+**1. ¿Cuánta información resume cada componente?** La primera componente (PC1) explica el 29.4% de las diferencias entre estados, la segunda (PC2) el 22.2%, la tercera el 17.9% y la cuarta el 11.2%. Con las dos primeras se logra un 51.6%, es decir, poco más de la mitad de la información; para llegar a cerca del 80% se necesitan cuatro componentes (80.7%). Esto quiere decir que las diferencias entre estados **no** se reducen a un solo patrón, sino que hay varios patrones al mismo tiempo. Aun así, pasar de 15 variables a 4 componentes sin perder mucha información es una simplificación útil.
+
+**2. ¿Qué representa la PC1?** Contrapone dos grupos de categorías. Del lado positivo están verduras (0.43), cereales (0.38), azúcar (0.37) y aceites (0.32); del lado negativo, otros alimentos (-0.37), bebidas (-0.30) y alimentos fuera del hogar (-0.21). Se puede leer así: los estados con valores altos en PC1 destinan relativamente más a productos básicos para cocinar (verduras, cereales, azúcar, aceites), mientras que los estados con valores bajos destinan más a otros alimentos, bebidas y comida fuera del hogar. Como los porcentajes suman 100, es natural que cuando una categoría pesa más, otras pesen menos; por eso las componentes aparecen como "contrastes".
+
+**3. ¿Qué representa la PC2?** Del lado positivo están bebidas (0.38), huevo (0.38), café (0.37), especias (0.33), tubérculos (0.32) y aceites (0.31); del lado negativo, frutas (-0.33), alimentos fuera del hogar (-0.25) y carnes (-0.21). Es coherente con lo visto en las medias regionales: el Norte es la región con más bebidas, huevo, café, especias y tubérculos, así que esta componente probablemente ayuda a distinguir a los estados del Norte del resto.
+
+**4. ¿Cómo leer el biplot y la proyección de los estados?** Los estados que aparecen cerca entre sí tienen perfiles de consumo parecidos, y los que están lejos son distintos. Las flechas que apuntan en la misma dirección (por ejemplo verduras, cereales y azúcar) indican categorías que suben juntas; las que apuntan en direcciones opuestas (por ejemplo verduras y otros alimentos) indican categorías que tienden a compensarse. Los colores por región muestran que las regiones se separan en parte, pero no de forma perfecta: hay estados de una región que se parecen más a los de otra.
+
+**5. El caso de los alimentos fuera del hogar.** Esta variable pesa un poco en PC1 y en PC2 (con signo negativo), pero su mayor peso está en la cuarta componente (0.49). Esto indica que su comportamiento no está ligado a los dos patrones principales, sino que varía de manera más independiente. Por eso conviene analizarla aparte, como se hizo en las secciones 5 y 6.
+
+# 8. Análisis de conglomerados (Clusters)
+
+El análisis de conglomerados busca agrupar entidades federativas con perfiles porcentuales de consumo similares. Para ello se estandarizan las variables alimentarias y se utiliza la distancia euclidiana junto con el método jerárquico de Ward.
+
+:::: panel-tabset
+
+## 8.1 Estandarización y matriz de distancias
+
+```{r}
+datos_escalados <- scale(datos_num)
+distancias <- dist(datos_escalados, method = "euclidean")
+```
+
+## 8.2 Dendrograma
+
+```{r}
+modelo_jerarquico <- hclust(distancias, method = "ward.D2")
+
+fviz_dend(
+  modelo_jerarquico,
+  k = 3,
+  rect = TRUE,
+  cex = 0.65,
+  k_colors = c("#3976A8", "#E3A23B", "#4A9B78"),
+  main = "Dendrograma de las entidades federativas"
+)
+```
+
+## 8.3 Selección del número de clusters
+
+Se compara la silueta promedio para soluciones de 2 a 6 grupos. La cantidad de conglomerados con mayor silueta promedio será la seleccionada por este criterio.
+
+```{r}
+set.seed(123)
+
+k_evaluados <- 2:6
+
+silhouette_promedio <- sapply(k_evaluados, function(k) {
+  grupos <- cutree(modelo_jerarquico, k = k)
+  sil <- cluster::silhouette(grupos, distancias)
+  mean(sil[, "sil_width"])
+})
+
+tabla_silueta <- tibble(
+  k = k_evaluados,
+  Silueta_promedio = silhouette_promedio
+)
+
+kable(tabla_silueta |> mutate(Silueta_promedio = round(Silueta_promedio, 3)),
+      caption = "Comparación de soluciones mediante silueta") |>
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover"))
+```
+
+```{r}
+ggplot(tabla_silueta, aes(x = k, y = Silueta_promedio)) +
+  geom_line(color = "#3976A8") +
+  geom_point(size = 3, color = "#24476b") +
+  scale_x_continuous(breaks = k_evaluados) +
+  labs(title = "Silueta promedio según número de clusters",
+       x = "Número de clusters (k)", y = "Silueta promedio") +
+  theme_minimal()
+```
+
+## 8.4 Formación de clusters
+
+```{r}
+k_optimo <- k_evaluados[which.max(silhouette_promedio)]
+
+set.seed(123)
+modelo_kmeans <- kmeans(datos_escalados, centers = k_optimo, nstart = 50)
+
+datos_cluster <- datos |>
+  mutate(Cluster = factor(modelo_kmeans$cluster))
+
+cat("Número de clusters seleccionado:", k_optimo)
+```
+
+## 8.5 Visualización de los grupos
+
+```{r}
+fviz_cluster(
+  modelo_kmeans,
+  data = datos_escalados,
+  geom = "point",
+  ellipse.type = "convex",
+  show.clust.cent = TRUE,
+  palette = "Set2",
+  ggtheme = theme_minimal()
+) +
+  labs(title = "Agrupación de las entidades federativas")
+```
+
+## 8.6 Entidades que integran cada cluster
+
+```{r}
+datos_cluster |>
+  select(NOM_ENT, ZONA, Cluster) |>
+  arrange(Cluster, NOM_ENT) |>
+  kable(caption = "Entidades federativas asignadas a cada cluster") |>
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover"))
+```
+
+## 8.7 Perfil promedio de cada cluster
+
+```{r}
+perfil_cluster <- datos_cluster |>
+  group_by(Cluster) |>
+  summarise(across(all_of(vars_alimentos), mean), .groups = "drop")
+
+kable(perfil_cluster |> mutate(across(where(is.numeric), ~ round(.x, 2))),
+      caption = "Perfil porcentual promedio de los clusters") |>
+  kable_styling(full_width = TRUE, bootstrap_options = c("striped", "hover")) |>
+  scroll_box(width = "100%", height = "350px")
+```
+
+```{r}
+perfil_cluster |>
+  pivot_longer(-Cluster, names_to = "categoria", values_to = "media") |>
+  ggplot(aes(x = categoria, y = media, color = Cluster, group = Cluster)) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 2) +
+  labs(title = "Perfil de consumo por cluster",
+       x = "Categoría alimentaria", y = "Media porcentual",
+       color = "Cluster") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+## 8.8 Distribución regional de los clusters
+
+```{r}
+datos_cluster |>
+  count(Cluster, ZONA) |>
+  ggplot(aes(x = Cluster, y = n, fill = ZONA)) +
+  geom_col(position = "fill") +
+  scale_y_continuous(labels = percent) +
+  scale_fill_brewer(palette = "Set2") +
+  labs(title = "Composición regional de cada cluster",
+       x = "Cluster", y = "Proporción de entidades", fill = "Región") +
+  theme_minimal()
+```
+
+::::
+
+**Interpretación:** el análisis de conglomerados agrupa a los estados que "se parecen" en su forma de repartir el gasto en alimentos. El criterio de la silueta eligió **4 grupos** (silueta promedio de 0.268, frente a 0.192 con 2 grupos, 0.225 con 3 y 5, y 0.232 con 6). Un valor de 0.27 es moderado-bajo: significa que los grupos existen, pero sus fronteras no son tajantes y algunos estados podrían quedar cerca del límite entre dos grupos.
+
+Los cuatro perfiles son:
+
+- **Cluster 1 (13 estados):** Aguascalientes, Ciudad de México, Guanajuato, Guerrero, Hidalgo, Jalisco, Michoacán, Morelos, México, Puebla, Querétaro, Tlaxcala y Zacatecas. Es un grupo mayormente del Centro con una canasta equilibrada: tiene el mayor porcentaje en frutas (4.67%), buen peso de verduras (10.75%) y carnes (18.40%), alimentos fuera del hogar relativamente altos (18.10%) y uno de los menores pesos de bebidas (6.01%).
+- **Cluster 2 (10 estados):** Baja California, Baja California Sur, Chihuahua, Coahuila, Durango, Nuevo León, San Luis Potosí, Sinaloa, Sonora y Tamaulipas. Es el grupo del Norte: destaca en bebidas (10.53%), huevo (4.46%), café (1.11%), especias (1.04%) y tubérculos (1.79%), y tiene el menor porcentaje de carnes (14.53%).
+- **Cluster 3 (4 estados):** Chiapas, Oaxaca, Tabasco y Veracruz, todos del Sur. Destaca en carnes (22.62%), cereales (15.90%), pescado (2.83%), azúcar (1.71%) y verduras (11.48%), y es el que menos destina a alimentos fuera del hogar (13.08%), a otros alimentos (8.72%) y a bebidas (5.58%).
+- **Cluster 4 (5 estados):** Campeche, Colima, Nayarit, Quintana Roo y Yucatán. Su rasgo más claro es el enorme peso de otros alimentos (18.13%, contra 11.84% del promedio nacional) y el mayor porcentaje en alimentos fuera del hogar (19.02%); en contraste, destina poco a verduras (6.84%), cereales (13.01%), huevo (2.84%) y frutas (2.57%). Son estados costeros, y podría ser que eso se relacione con su perfil, pero esta base no permite comprobarlo.
+
+Con la gráfica de composición regional se ve que los clusters coinciden en buena parte con las regiones (el cluster 2 es casi todo Norte, el 3 es todo Sur y el 1 es casi todo Centro), pero no del todo: el cluster 4 mezcla estados del Sur y del Centro, y el cluster 1 incluye a Guerrero (Sur) y a Zacatecas (Norte). Esto muestra que la región es una pista útil, pero no la única forma de explicar las semejanzas en el consumo.
+
+Recordemos que los grupos son agrupaciones estadísticas de estados: no representan tipos de personas ni prueban las causas del consumo.
+
+# 9. Conclusiones generales
+
+A lo largo del proyecto se analizó cómo reparten su gasto en alimentos los 32 estados de México. Estas son las principales conclusiones, organizadas según las preguntas que guiaron el análisis.
+
+**1. ¿Qué pesa más y qué pesa menos en la canasta?** En promedio, las carnes (17.5%) y los alimentos fuera del hogar (17.3%) son las categorías con mayor participación, seguidas de los cereales (14.4%). Las de menor participación son las especias, el azúcar y el café, todas por debajo de 1%. Además, las categorías que más cambian entre estados son otros alimentos, carnes y alimentos fuera del hogar, mientras que los cereales son los más parecidos en todo el país.
+
+**2. ¿Qué diferencias se ven entre Norte, Centro y Sur?** Cada región tiene un perfil propio. El Sur destina más a carnes, pescado y azúcar; el Centro destaca en alimentos fuera del hogar, verduras y frutas; y el Norte en bebidas, huevo, leche y café. En alimentos fuera del hogar, el Centro tiene el promedio más alto (19.2%), seguido del Norte (16.9%) y del Sur (14.5%).
+
+**3. ¿Hay diferencia entre Norte y Sur en alimentos fuera del hogar?** La prueba t de Welch no encontró evidencia suficiente (p = 0.106). Aunque el Norte gasta en promedio unos 2.4 puntos más, esa diferencia es compatible con el azar, sobre todo por el número reducido de estados en cada región.
+
+**4. ¿Qué dice el ANOVA sobre las tres regiones?** Sí encontró diferencias (p = 0.0047). La prueba de Tukey indica que la diferencia está entre el **Centro y el Sur**: el Sur destina unos 4.7 puntos porcentuales menos a comer fuera de casa. El Norte queda en una posición intermedia, sin diferencias claras con ninguna de las otras dos. La región explica cerca de un tercio de las diferencias entre estados en esta variable.
+
+**5. ¿Qué resume el PCA?** Las diferencias entre estados se explican por varios patrones a la vez: dos componentes recogen apenas poco más de la mitad de la información y se necesitan cuatro para llegar a cerca del 80%. El primer patrón contrapone los productos básicos de cocina (verduras, cereales, azúcar y aceites) frente a otros alimentos, bebidas y comida fuera del hogar; el segundo separa en buena medida a los estados con más bebidas, huevo, café y especias (Norte) de los que destinan más a frutas y carnes.
+
+**6. ¿Qué perfiles de consumo identificó el análisis de clusters?** Se identificaron cuatro grupos de estados: uno del Centro con canasta equilibrada y más frutas y verduras, uno del Norte con más bebidas y huevo, uno del Sur (Chiapas, Oaxaca, Tabasco y Veracruz) con muchas carnes y poca comida fuera del hogar, y uno de estados costeros (Campeche, Colima, Nayarit, Quintana Roo y Yucatán) con un peso muy alto de otros alimentos y de comida fuera del hogar. Los grupos se parecen a las regiones, pero no coinciden con ellas por completo.
+
+**Conclusión general:** los estados de México no reparten su gasto en alimentos de la misma manera, y parte de esa diferencia se relaciona con la región donde se ubican, aunque no es la única forma de entenderla. Las herramientas usadas se complementan: las pruebas de hipótesis y el ANOVA mostraron que hay diferencias reales entre algunas regiones (en particular Centro y Sur), mientras que el PCA y los clusters mostraron que existen grupos de estados con hábitos parecidos que no siempre siguen las fronteras regionales. En conjunto, el análisis ofrece una radiografía de los patrones de consumo de alimentos del país y deja ver que conviene estudiar a los estados con atención a sus características propias, y no solo por su región.
+
+
+**Limitaciones:** la base contiene 32 observaciones estatales. No incluye información individual de hogares, ingresos, precios ni características sociodemográficas. Por tanto, los resultados permiten describir patrones territoriales, pero no identificar las causas de las diferencias ni generalizar automáticamente a las decisiones de cada hogar. Además, debido a que las categorías son porcentajes que suman 100, los análisis de correlación y multivariados deben interpretarse considerando la naturaleza composicional de los datos.
