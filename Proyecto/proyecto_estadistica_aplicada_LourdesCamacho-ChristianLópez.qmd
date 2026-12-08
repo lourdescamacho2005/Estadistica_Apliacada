@@ -1,0 +1,419 @@
+---
+title: "Productividad y rendimientos a escala en la manufactura mexicana"
+subtitle: "Proyecto de Estadística Aplicada"
+author: "Lourdes Camacho y Christian Lopez"
+date: "Diciembre de 2026"
+lang: es
+format:
+  html:
+    theme: flatly
+    toc: true
+    toc-title: "Contenido"
+    toc-location: left
+    toc-depth: 2
+    toc-expand: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+# Resumen
+
+La manufactura genera más de un tercio del valor agregado de México, pero su producción está muy concentrada. Con datos de 2023 para 2,273 municipios (Censos Económicos 2024 del INEGI) respondemos tres preguntas:
+
+1.  ¿Cuánto produce un trabajador manufacturero típico?
+2.  ¿La producción crece más que proporcionalmente cuando aumentan el trabajo y el capital?
+3.  ¿La productividad es igual en las cuatro regiones del país?
+
+| Tema del curso | Sección |
+|:---|:---|
+| Análisis exploratorio de datos (EDA) | 3 |
+| Estimación puntual (momentos y máxima verosimilitud) | 4 |
+| Intervalos de confianza | 5 |
+| Pruebas de hipótesis | 6 |
+| ANOVA de un factor | 7 |
+
+# 1. Introducción y objetivos
+
+En 2023 la manufactura empleó a 7.19 millones de personas y generó el 34.4 % del valor agregado del país (INEGI, 2025). Pero esa riqueza no se reparte de forma pareja: el Norte, con el 10 % de los municipios, produce el 40 %, mientras que el Sur, con el 44 % de los municipios, genera apenas el 6 %.
+
+**Objetivos:**
+
+1.  Describir cómo se distribuye la productividad de los municipios.
+2.  Estimar la productividad típica de un trabajador manufacturero y construir intervalos de confianza.
+3.  Probar si hay rendimientos crecientes a escala con una función Cobb-Douglas.
+4.  Comparar la productividad de las cuatro regiones con un ANOVA.
+
+# 2. Datos
+
+Los datos vienen del **Sistema Automatizado de Información Censal (SAIC)** de los Censos Económicos 2024 del INEGI: sector 31-33 (industrias manufactureras), año 2023, por municipio. Cada fila es un municipio y usamos estas variables:
+
+| Variable | Qué es | Clave INEGI | Unidad |
+|:---|:---|:---|:---|
+| `Y` | Valor agregado: lo que produce el municipio | A131A | Millones de pesos |
+| `L` | Personal ocupado (trabajo) | H001A | Personas |
+| `K` | Activos fijos: maquinaria, edificios y equipo (capital) | Q000A | Millones de pesos |
+| `region` | Región económica según Banco de México | — | Norte, Centro-Norte, Centro o Sur |
+
+```{r}
+library(readxl)
+
+crudo <- read_excel("SAIC_Exporta_2026116_131429519.xlsx", skip = 4, col_types = "text")
+crudo <- as.data.frame(crudo)
+names(crudo) <- c("anio", "entidad", "municipio", "actividad", "UE", "L", "K", "Y")
+crudo <- crudo[!is.na(as.numeric(crudo$anio)), ]
+
+crudo$L <- as.numeric(crudo$L)
+crudo$K <- as.numeric(crudo$K)
+crudo$Y <- as.numeric(crudo$Y)
+
+datos <- crudo[!is.na(crudo$municipio) & grepl("31-33", crudo$actividad), ]
+
+datos <- datos[!is.na(datos$L) & !is.na(datos$K) & !is.na(datos$Y), ]
+datos <- datos[datos$L > 0 & datos$K > 0 & datos$Y > 0, ]
+
+estado <- as.numeric(substr(datos$entidad, 1, 2))
+datos$region <- NA
+datos$region[estado %in% c(2, 5, 8, 19, 26, 28)] <- "Norte"
+datos$region[estado %in% c(1, 3, 6, 10, 14, 16, 18, 24, 25, 32)] <- "Centro-Norte"
+datos$region[estado %in% c(9, 11, 13, 15, 17, 21, 22, 29)] <- "Centro"
+datos$region[estado %in% c(4, 7, 12, 20, 23, 27, 30, 31)] <- "Sur"
+datos$region <- factor(datos$region, levels = c("Norte", "Centro-Norte", "Centro", "Sur"))
+
+datos$lnY <- log(datos$Y)
+datos$lnL <- log(datos$L)
+datos$lnK <- log(datos$K)
+datos$prod <- 1000 * datos$Y / datos$L
+datos$lprod <- log(datos$prod)
+datos$kl <- 1000 * datos$K / datos$L
+
+colores <- c("Norte" = "tomato", "Centro-Norte" = "orange", "Centro" = "seagreen", "Sur" = "steelblue")
+color_punto <- adjustcolor(colores[datos$region], alpha.f = 0.5)
+
+nrow(datos)
+```
+
+Después de quitar los municipios sin datos completos, quedan **2,273 municipios** de los 32 estados.
+
+# 3. Análisis exploratorio (EDA)
+
+## 3.1 Resumen de las variables
+
+```{r}
+summary(datos[, c("Y", "L", "K", "prod")])
+```
+
+**Cómo se interpreta.** En todas las variables la **media** (*Mean*) es mucho mayor que la **mediana** (*Median*). Por ejemplo, la productividad media es de 262 mil pesos por trabajador, pero la mediana es de solo 99 mil. Esto pasa porque la mayoría de los municipios son pequeños y unos pocos, muy grandes, jalan el promedio hacia arriba. A esto se le llama **asimetría positiva**.
+
+## 3.2 Histogramas: por qué usamos logaritmos
+
+```{r}
+#| fig-width: 9
+#| fig-height: 4
+par(mfrow = c(1, 2))
+
+hist(datos$prod, breaks = 50, col = "steelblue", border = "white",
+     main = "Productividad", xlab = "Miles de pesos por trabajador")
+
+hist(datos$lprod, breaks = 40, col = "seagreen", border = "white",
+     main = "Logaritmo de la productividad", xlab = "ln(productividad)")
+```
+
+**Cómo se interpreta.** A la izquierda, casi todos los municipios se amontonan cerca de cero. A la derecha, con logaritmos, la forma se parece a una campana (distribución normal). Por eso trabajamos con el **logaritmo de la productividad**: cumple mejor el supuesto de normalidad de las pruebas que vamos a usar.
+
+## 3.3 Productividad por región
+
+```{r}
+boxplot(lprod ~ region, data = datos,
+        col = colores,
+        xlab = "Región", ylab = "ln(productividad)")
+
+aggregate(prod ~ region, data = datos, FUN = median)
+```
+
+**Cómo se interpreta.** Las cajas no están a la misma altura. El **Norte** tiene la productividad más alta (un trabajador típico genera 215 mil pesos al año) y el **Sur** la más baja (71 mil). En la sección 7 probamos si esta diferencia es real o si podría ser casualidad.
+
+## 3.4 Producción, trabajo y capital
+
+```{r}
+#| fig-width: 9
+#| fig-height: 4.5
+par(mfrow = c(1, 2))
+
+plot(datos$lnL, datos$lnY, pch = 19, cex = 0.6, col = color_punto,
+     main = "Trabajo", xlab = "ln(personal ocupado)", ylab = "ln(valor agregado)")
+abline(lm(lnY ~ lnL, data = datos), lwd = 3)
+legend("topleft", legend = names(colores), col = colores, pch = 19, bty = "n", cex = 0.8)
+
+plot(datos$lnK, datos$lnY, pch = 19, cex = 0.6, col = color_punto,
+     main = "Capital", xlab = "ln(activos fijos)", ylab = "ln(valor agregado)")
+abline(lm(lnY ~ lnK, data = datos), lwd = 3)
+legend("topleft", legend = names(colores), col = colores, pch = 19, bty = "n", cex = 0.8)
+```
+
+**Cómo se interpreta.** Cada punto es un municipio. Los puntos forman una línea que sube: los municipios con más trabajadores y más capital producen más. Que la relación se vea como una línea recta (en logaritmos) es justo lo que supone el modelo Cobb-Douglas de la sección 6. Los colores están mezclados a lo largo de toda la línea, así que esta relación se cumple en todas las regiones.
+
+## 3.5 Productividad y capital por trabajador
+
+```{r}
+#| fig-width: 7
+#| fig-height: 5
+plot(log(datos$kl), datos$lprod, pch = 19, cex = 0.6, col = color_punto,
+     xlab = "ln(capital por trabajador)", ylab = "ln(productividad)")
+abline(lm(lprod ~ log(kl), data = datos), lwd = 3)
+legend("topleft", legend = names(colores), col = colores, pch = 19, bty = "n", cex = 0.8)
+
+cor(log(datos$kl), datos$lprod)
+
+aggregate(kl ~ region, data = datos, FUN = median)
+```
+
+**Cómo se interpreta.** Los municipios donde cada trabajador tiene más capital (más maquinaria y equipo) son más productivos: la correlación es de **0.78**. Los puntos azules del **Sur** se concentran abajo a la izquierda (poco capital y poca productividad), y los rojos del **Norte** más arriba a la derecha. Un trabajador típico del Sur cuenta con 64 mil pesos de capital, contra 140 mil en el Norte. Esto ayuda a explicar las diferencias entre regiones que se prueban en la sección 7.
+
+# 4. Estimación puntual
+
+**Qué se hizo.** Suponemos que el logaritmo de la productividad sigue una distribución normal con media $\mu$ y varianza $\sigma^2$. Queremos estimar esos dos parámetros con la muestra.
+
+-   **Método de momentos:** igualamos el promedio de la población con el de la muestra. El resultado es $\hat\mu = \bar X$ (la media muestral) y $\hat\sigma^2 = \frac{1}{n}\sum (X_i - \bar X)^2$.
+-   **Máxima verosimilitud:** buscamos los valores de $\mu$ y $\sigma^2$ que hacen más probable haber obtenido nuestros datos. Para la distribución normal da **los mismos** estimadores que el método de momentos.
+
+```{r}
+x <- datos$lprod
+n <- length(x)
+
+media <- mean(x)
+var_mv <- sum((x - media)^2) / n
+var_s2 <- var(x)
+
+media
+var_mv
+var_s2
+
+exp(media)
+```
+
+**Cómo se interpreta.**
+
+-   La media del logaritmo es 4.78. Al regresarla a pesos con la exponencial, **un trabajador manufacturero típico genera unos 119 mil pesos al año**.
+-   **¿Qué varianza usar?** $S^2$ (que divide entre $n-1$) es **insesgado**: en promedio le atina al valor real. El estimador de máxima verosimilitud (que divide entre $n$) es **sesgado**, porque tiende a quedarse un poco abajo. Pero con 2,273 municipios la diferencia es mínima (1.1763 contra 1.1768), así que el sesgo casi desaparece. Por eso se dice que es **asintóticamente insesgado**.
+
+**Precisión de la media.** Para una muestra aleatoria, $E(\bar X) = \mu$ (la media muestral es insesgada) y $Var(\bar X) = \sigma^2/n$: entre más datos, menos varía la media. Su desviación estándar se llama **error estándar**.
+
+```{r}
+sd(x) / sqrt(n)
+
+sd(x) / sqrt(100)
+```
+
+Con 2,273 municipios el error estándar es de 0.023; con solo 100 sería de 0.108, casi **5 veces más grande**. Por eso nuestra estimación de la productividad típica es tan precisa.
+
+**¿Siempre es mejor un estimador insesgado?** No necesariamente. Para comparar estimadores se usa el **error cuadrático medio**: $ECM = Varianza + Sesgo^2$, que mide qué tan lejos queda, en promedio, el estimador del valor real. Para datos normales:
+
+```{r}
+s2 <- var_s2
+
+ecm_s2 <- 2 * s2^2 / (n - 1)
+
+ecm_mv <- 2 * (n - 1) * s2^2 / n^2 + (s2 / n)^2
+
+ecm_s2
+ecm_mv
+```
+
+El estimador de máxima verosimilitud, aunque es **sesgado**, tiene un ECM un poco **menor** que $S^2$, porque su varianza es más chica. Así que un estimador insesgado no siempre es el mejor. Con nuestra muestra la diferencia es mínima (0.001219 contra 0.001218), así que cualquiera de los dos funciona.
+
+# 5. Intervalos de confianza
+
+**Qué se hizo.** Construimos un intervalo al 95 % para la media del logaritmo de la productividad. Como no conocemos la varianza real, usamos la distribución **t de Student**:
+
+$$\bar X \pm t_{0.025,\,n-1}\,\frac{S}{\sqrt n}$$
+
+La función `t.test()` de R calcula este intervalo directamente.
+
+```{r}
+ic <- t.test(datos$lprod)$conf.int
+ic
+
+exp(ic)
+
+error_est <- sd(datos$lprod) / sqrt(nrow(datos))
+ic_z <- mean(datos$lprod) + c(-1, 1) * qnorm(0.975) * error_est
+exp(ic_z)
+```
+
+**¿Qué cambia si la varianza es conocida o desconocida?** Si conociéramos $\sigma$, usaríamos la distribución normal ($z = 1.96$). Como no la conocemos, la estimamos con $S$ y usamos la $t$ de Student, que da intervalos un poco más anchos para compensar esa incertidumbre extra. Con 2,273 datos, la $t$ y la $z$ son casi iguales, así que los dos intervalos salen prácticamente idénticos (114 a 125 mil pesos).
+
+```{r}
+for (r in levels(datos$region)) {
+  ic_r <- t.test(datos$lprod[datos$region == r])$conf.int
+  cat(r, ": de", round(exp(ic_r[1]), 1), "a", round(exp(ic_r[2]), 1), "miles de pesos\n")
+}
+```
+
+```{r}
+#| fig-width: 7
+#| fig-height: 4
+regiones <- levels(datos$region)
+centro <- inferior <- superior <- c()
+for (r in regiones) {
+  prueba <- t.test(datos$lprod[datos$region == r])
+  centro   <- c(centro, exp(prueba$estimate))
+  inferior <- c(inferior, exp(prueba$conf.int[1]))
+  superior <- c(superior, exp(prueba$conf.int[2]))
+}
+par(mar = c(4.5, 8, 1, 1))
+plot(centro, 4:1, xlim = c(60, 280), pch = 19, cex = 2, col = colores, yaxt = "n",
+     xlab = "Miles de pesos por trabajador", ylab = "")
+arrows(inferior, 4:1, superior, 4:1, angle = 90, code = 3, length = 0.05, lwd = 3, col = colores)
+axis(2, at = 4:1, labels = regiones, las = 1)
+```
+
+**Cómo se interpreta.**
+
+-   Para todo el país, la productividad típica está **entre 114 y 125 mil pesos por trabajador**, con 95 % de confianza.
+-   El "95 % de confianza" significa que, si repitiéramos el muestreo muchas veces, el 95 % de los intervalos que construyéramos contendrían el valor real. No significa que haya 95 % de probabilidad de que el valor real esté en este intervalo en particular.
+-   Por región, **ningún intervalo se cruza con otro**: Norte (203 a 268), Centro-Norte (159 a 188), Centro (130 a 155) y Sur (74 a 84). Es una primera señal de que las regiones son distintas.
+
+# 6. Prueba de hipótesis: rendimientos a escala
+
+**Qué se hizo.** Estimamos la función de producción Cobb-Douglas en logaritmos (Cobb y Douglas, 1928):
+
+$$\ln Y = \beta_0 + \beta_2 \ln L + \beta_3 \ln K + u$$
+
+$\beta_2$ y $\beta_3$ son **elasticidades**: cuánto sube la producción, en porcentaje, si el trabajo o el capital suben 1 %.
+
+```{r}
+modelo <- lm(lnY ~ lnL + lnK, data = datos)
+summary(modelo)
+```
+
+**Cómo se interpreta.** Si el trabajo sube 1 %, la producción sube **0.636 %**; si el capital sube 1 %, sube **0.549 %**. Las dos son significativas (p-valor menor a 0.001) y el modelo explica el **95 %** de las diferencias entre municipios (R² = 0.952).
+
+**La prueba.** Si la suma $\beta_2 + \beta_3$ es igual a 1, al duplicar trabajo y capital la producción se duplica (**rendimientos constantes**). Si es mayor que 1, crece más del doble (**rendimientos crecientes**). La suma da 0.636 + 0.549 = **1.185**, pero hay que probar si es mayor que 1 o si la diferencia podría ser casualidad.
+
+-   **Hipótesis nula:** $H_0: \beta_2 + \beta_3 = 1$ (rendimientos constantes)
+-   **Hipótesis alternativa:** $H_1: \beta_2 + \beta_3 \neq 1$
+-   **Nivel de significancia:** 5 %. Es el riesgo que aceptamos de cometer un **error tipo I** (rechazar $H_0$ cuando en realidad es cierta).
+-   **Regla de decisión:** se rechaza $H_0$ si el p-valor es menor a 0.05, o si $|t|$ es mayor que 1.96.
+
+Para hacer la prueba con `summary()`, reacomodamos el modelo. Si restamos $\ln L$ de los dos lados, el coeficiente de `lnL` pasa a ser exactamente $\beta_2 + \beta_3 - 1$. Así, su prueba t responde directamente si la suma es igual a 1.
+
+```{r}
+modelo_prueba <- lm(I(lnY - lnL) ~ lnL + I(lnK - lnL), data = datos)
+summary(modelo_prueba)$coefficients["lnL", ]
+```
+
+**Resultado.** El coeficiente es 0.185 (o sea, 1.185 − 1), con un **t = 25.47** y un p-valor menor a 0.001. Como 25.47 es mucho mayor que 1.96, **se rechaza $H_0$**: hay **rendimientos crecientes a escala**. Si un municipio duplica sus trabajadores y su maquinaria, su producción se multiplica por $2^{1.185} = 2.27$, más del doble.
+
+Si no hubiéramos rechazado $H_0$, eso no probaría que los rendimientos son constantes; solo diría que no hubo suficiente evidencia en contra (y podríamos estar cometiendo un **error tipo II**).
+
+# 7. ANOVA: ¿la productividad es igual en todas las regiones?
+
+**Qué se hizo.** El ANOVA de un factor compara las medias de varios grupos. Aquí el factor es la **región** (4 grupos) y la variable es el **logaritmo de la productividad**.
+
+-   **Hipótesis nula:** $H_0$: las cuatro regiones tienen la misma productividad media.
+-   **Hipótesis alternativa:** $H_1$: al menos una región tiene una media distinta.
+
+**Cómo funciona.** El ANOVA separa la variación total ($SS$) en dos partes:
+
+-   **Entre regiones ($SS_B$):** qué tan lejos está la media de cada región de la media general.
+-   **Dentro de las regiones ($SS_W$):** qué tanto varían los municipios dentro de su misma región.
+
+Se cumple que $SS = SS_B + SS_W$. Con eso se calcula $F = \frac{SS_B/(k-1)}{SS_W/(N-k)}$. Si $F$ es grande, las regiones son más distintas entre sí de lo que se esperaría por casualidad.
+
+## 7.1 Cálculo paso a paso
+
+```{r}
+k <- 4
+N <- nrow(datos)
+media_general <- mean(datos$lprod)
+media_region  <- tapply(datos$lprod, datos$region, mean)
+n_region      <- tapply(datos$lprod, datos$region, length)
+
+SSB <- sum(n_region * (media_region - media_general)^2)
+SSW <- sum((datos$lprod - media_region[datos$region])^2)
+SS  <- sum((datos$lprod - media_general)^2)
+
+F_calc <- (SSB / (k - 1)) / (SSW / (N - k))
+F_critico <- qf(0.95, k - 1, N - k)
+
+SSB; SSW; SS
+F_calc
+F_critico
+```
+
+## 7.2 Verificación con R
+
+```{r}
+anova_modelo <- aov(lprod ~ region, data = datos)
+summary(anova_modelo)
+```
+
+**Resultado.** Las dos formas dan lo mismo: $SS_B$ = 351.92, $SS_W$ = 2,321.76 y $SS$ = 2,673.68 (se cumple que $SS_B + SS_W = SS$). El valor **F = 114.6** es mucho mayor que el valor crítico de 2.61, y el p-valor es menor a 0.001. Por lo tanto, **se rechaza $H_0$: la productividad no es igual en todas las regiones.**
+
+**¿Qué tanto importa la región?** El ANOVA dice que las regiones son distintas, pero no cuánto. Para eso se divide la variación entre regiones entre la variación total:
+
+```{r}
+SSB / SS
+```
+
+La región explica el **13 %** de las diferencias de productividad. El 87 % restante son diferencias entre municipios de la misma región. Es decir, la región sí importa, pero dentro de cada región hay municipios muy distintos entre sí.
+
+## 7.3 Supuestos del ANOVA
+
+El ANOVA supone que los datos de cada región son **normales** y que las regiones tienen **la misma varianza**. Lo revisamos con tres pruebas:
+
+```{r}
+tapply(datos$lprod, datos$region, function(x) shapiro.test(x)$p.value)
+
+bartlett.test(lprod ~ region, data = datos)
+
+kruskal.test(lprod ~ region, data = datos)
+```
+
+| Prueba | ¿Para qué sirve? | Resultado |
+|:---|:---|:---|
+| Shapiro-Wilk | Revisa si los datos son normales | p < 0.001 en las 4 regiones: no son exactamente normales |
+| Bartlett | Revisa si las varianzas son iguales | p < 0.001: las varianzas no son idénticas |
+| Kruskal-Wallis | Hace la comparación sin necesitar normalidad | p < 0.001: las regiones sí son distintas |
+
+**Cómo se interpreta.** Los supuestos no se cumplen perfectamente. Pero con muestras tan grandes el ANOVA sigue funcionando bien, y la prueba de **Kruskal-Wallis**, que no necesita normalidad, llega a la misma conclusión. Así que el resultado es confiable.
+
+## 7.4 ¿Cuáles regiones son distintas?
+
+Rechazar $H_0$ solo dice que **al menos una** región es distinta, no que todas lo sean. Para saber cuáles, usamos la **prueba de Tukey**, que compara las regiones de dos en dos.
+
+```{r}
+TukeyHSD(anova_modelo)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4.5
+par(mar = c(4.5, 11, 2, 1))
+plot(TukeyHSD(anova_modelo), las = 1, col = "steelblue")
+```
+
+**Cómo se lee la gráfica.** Cada línea es el intervalo de confianza de la diferencia entre dos regiones. Si la línea **no toca el cero** (la línea punteada), las dos regiones son distintas.
+
+**Cómo se lee.** Cada fila compara dos regiones. Si el **p adj** es menor a 0.05 (o si el intervalo entre `lwr` y `upr` no incluye el cero), esas dos regiones son distintas.
+
+**Resultado.** Las **seis comparaciones** tienen un p adj menor a 0.05: **todas las regiones son distintas entre sí**. El orden es **Norte > Centro-Norte > Centro > Sur**, y un trabajador típico del Norte produce casi tres veces lo de uno del Sur.
+
+**¿Por qué el Sur produce menos por trabajador?** Sus trabajadores cuentan con mucho menos capital (64 mil pesos de maquinaria y equipo por trabajador, contra 140 mil en el Norte) y sus municipios son más pequeños. Como encontramos rendimientos crecientes (sección 6), los municipios pequeños producen menos por trabajador.
+
+# 8. Conclusiones
+
+1.  **La producción está muy concentrada:** la media es mucho mayor que la mediana, y en logaritmos la productividad se parece a una distribución normal.
+2.  **Un trabajador manufacturero típico genera unos 119 mil pesos al año** (intervalo al 95 %: de 114 a 125 mil). Los métodos de momentos y de máxima verosimilitud dan el mismo estimador.
+3.  **Hay rendimientos crecientes a escala:** la suma de elasticidades es 1.185 y es significativamente mayor que 1. Duplicar trabajadores y maquinaria multiplica la producción por 2.27.
+4.  **La productividad no es igual en las regiones:** el ANOVA (F = 114.6) y Kruskal-Wallis lo confirman, y según Tukey todas son distintas: Norte > Centro-Norte > Centro > Sur.
+5.  **Limitaciones:** usamos un solo año (2023) y los resultados muestran asociaciones, no causas. Además, las pruebas suponen una **muestra aleatoria** con observaciones **independientes**, pero nuestros datos son prácticamente un **censo** de los municipios del país, y los municipios vecinos tienden a parecerse entre sí. Por eso los resultados deben leerse como una descripción de la manufactura mexicana en 2023 más que como una muestra de algo más grande.
+
+# Referencias
+
+-   Banco de México. (2025). *Reporte sobre las economías regionales, enero-marzo 2025*.
+-   Cobb, C. W. y Douglas, P. H. (1928). A theory of production. *American Economic Review, 18*(1), 139-165.
+-   Gujarati, D. N. y Porter, D. C. (2010). *Econometría* (5a. ed.). McGraw-Hill.
+-   Instituto Nacional de Estadística y Geografía [INEGI]. (2025). *Censos Económicos 2024. Resultados definitivos*.
